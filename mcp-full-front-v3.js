@@ -5,7 +5,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 import { inspectRelayRedis } from "./relay-redis-inspection.js";
 
-const VERSION = "0.1.0.30";
+const VERSION = "0.1.0.31";
 const PORT = Number(process.env.PORT || 10006);
 const BACKEND_PORT = Number(process.env.GATEWAY_INTERNAL_PORT || 10001);
 const CONTROL_TOKEN = process.env.CONTROL_TOKEN || "";
@@ -509,10 +509,11 @@ async function batchedOptionalQueryRows(specs, bridgeId) {
 }
 
 // Work sessions outlive MCP transports. A missing row is never permission to reset.
-async function readWorkSession(bridgeId) {
+async function readWorkSession(bridgeId, key = "", known = "") {
   const { rows, truncated } = await queryRows(`SELECT c.id,c.context_value,c.context_json,c.updated_at,
  EXISTS (SELECT 1 FROM public.autsys_agent_rules r JOIN public.autsys_agent_registry a ON a.public_id=r.agent_public_id WHERE a.bootstrap_enabled=true AND a.lifecycle_status='active' AND r.is_active=true AND r.lifecycle_status='active' AND r.user_confirmed=true AND (COALESCE((r.metadata_json->>'bootstrap_pinned')::boolean,false)=true OR COALESCE((r.metadata_json->>'bootstrap_required')::boolean,false)=true)) AS has_rules
- FROM public.autsys_agent_global_context c WHERE c.context_key='GLOBAL_WORK_SESSION_V1' AND c.is_active AND c.bootstrap_required`, bridgeId, "work session");
+ FROM public.autsys_agent_global_context c WHERE c.is_active AND ${key ? "c.context_key="+sqlLiteral(key) : known ? "(c.context_key='GLOBAL_WORK_SESSION_V1' OR c.context_type='AUTSYS_SESSION_V1') AND c.context_json->>'sessionId'="+sqlLiteral(known) : "c.context_key='GLOBAL_WORK_SESSION_V1' AND c.bootstrap_required"}`, bridgeId, "work session");
+  if (key && !truncated && rows?.length === 0) return null;
   const row = rows?.[0], state = row?.context_json;
   if (truncated || rows?.length !== 1 || !state?.rule ||
       !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(state.sessionId) ||
@@ -522,24 +523,58 @@ async function readWorkSession(bridgeId) {
   return row;
 }
 
-async function bootstrap(scope, projectName = "", bridgeId = "") {
-  const row = await readWorkSession(bridgeId);
-  const workSession = row.context_json;
-  const active = workSession.status === "ATTIVA";
-  return { ok:true, operation:"session.status", source:"ROBERTA", bootstrapRevision:"6.4",
-    bootstrapStatus:active ? "RESUMED" : "CLOSED", workSession, fullBootstrap:false,
-    scope, requestedProject:scope === "PROJECT" ? projectName : null,
-    instruction:active ? "Continua la sessione. Verifica le regole pertinenti. Recupera solo il contesto mancante del progetto richiesto, senza riavviare o consumare handoff." : "Sessione chiusa. Attendi apertura esplicita di Guido." };
+function sessionKey(meta) {
+  const id = meta?.["openai/session"];
+  return typeof id === "string" && id.trim() ? "SESSION_V1_"+crypto.createHash("sha256").update(id).digest("hex") : "";
+}
+function withState(out, state) {
+  for (const g of out.globalContext || []) if (g.context_key === "GLOBAL_WORK_SESSION_V1") {
+    g.context_json = state;
+    g.context_value = state.status+" "+state.sessionId+" | "+state.rule;
+  }
+  return {...out, workSession:state, fullBootstrap:true};
+}
+async function bootstrap(scope, projectName = "", bridgeId = "", key = "", known = "", reload = false) {
+  if (scope === "PROJECT" && !projectName.trim()) throw new Error("projectName required");
+  let row = key || known ? await readWorkSession(bridgeId,key,known) : null;
+  if (known && !row && key) row = await readWorkSession(bridgeId,"",known);
+  if (known && row?.context_json.sessionId !== known) throw new Error("WORK_SESSION_ID_MISMATCH");
+  if (row) {
+    const workSession = row.context_json;
+    const active = workSession.status === "ATTIVA";
+    if (reload && active) return withState(await fullBootstrap(scope,projectName,bridgeId),workSession);
+    return {ok:true,operation:"session.status",source:"ROBERTA",bootstrapRevision:"6.5",
+      bootstrapStatus:active?"RESUMED":"CLOSED",workSession,fullBootstrap:false,
+      scope,requestedProject:scope==="PROJECT"?projectName:null,
+      instruction:active?"Continua la sessione. Recupera solo dati mancanti o variabili.":"Sessione chiusa. Attendi apertura esplicita."};
+  }
+  const base = (await readWorkSession(bridgeId)).context_json;
+  const out = await fullBootstrap(scope,projectName,bridgeId);
+  if (!out.ok) return out;
+  const state = {status:"ATTIVA",sessionId:crypto.randomUUID(),rule:base.rule,changedUtc:new Date().toISOString()};
+  const recordKey = key || "SESSION_V1_"+state.sessionId;
+  const request = {schema:"public",table:"autsys_agent_global_context",operation:"insert",
+    values:{context_key:recordKey,context_type:"AUTSYS_SESSION_V1",context_json:state,
+      context_value:state.status+" "+state.sessionId+" | "+state.rule,
+      is_active:true,bootstrap_required:false,source_type:"USER_EXPLICIT",source_reference:"AUTSYS MCP 6.5"},
+    maxAffectedRows:1,returning:["id"],idempotencyKey:"open-"+recordKey};
+  let error;
+  try { unwrap(await callBridge("pg.roberta.write",request,bridgeId),"session registration"); }
+  catch(e) { error=e; }
+  const saved = await readWorkSession(bridgeId,recordKey);
+  if (!saved) throw error || new Error("WORK_SESSION_NOT_SAVED");
+  if (saved.context_json.sessionId !== state.sessionId) return bootstrap(scope,projectName,bridgeId,recordKey);
+  return withState(out,state);
 }
 
 async function changeWorkSession({action,expectedId,confirmation,scope,projectName,bridgeId=""}) {
-  const row = await readWorkSession(bridgeId);
+  const row = await readWorkSession(bridgeId,"",expectedId);
   const old = row.context_json;
   if (expectedId !== old.sessionId || confirmation !== action+" "+expectedId)
     throw new Error("WORK_SESSION_CONFIRMATION_REQUIRED");
   if (scope === "PROJECT" && !projectName?.trim()) throw new Error("projectName required");
   if (action === "RICARICA" && old.status === "ATTIVA")
-    return { ...await fullBootstrap(scope,projectName,bridgeId), workSession:old };
+    return withState(await fullBootstrap(scope,projectName,bridgeId),old);
   const close = action === "CHIUDI" && old.status === "ATTIVA";
   const open = action === "APRI" && old.status === "CHIUSA";
   if (!open && !close) throw new Error("WORK_SESSION_INVALID_TRANSITION");
@@ -550,11 +585,11 @@ async function changeWorkSession({action,expectedId,confirmation,scope,projectNa
     values:{context_json:state,context_value:state.status+" "+state.sessionId+" | "+state.rule,updated_at:state.changedUtc},
     maxAffectedRows:1,returning:["id"],idempotencyKey:"work-session-"+action+"-"+expectedId};
   const receipt = unwrap(await callBridge("pg.roberta.write",request,bridgeId),"work session transition");
-  const actual = (await readWorkSession(bridgeId)).context_json;
+  const actual = (await readWorkSession(bridgeId,"",state.sessionId)).context_json;
   if (receipt.affectedRows !== 1 || receipt.replayed || actual.sessionId !== state.sessionId || actual.status !== state.status)
     throw new Error("WORK_SESSION_CHANGED_CHECK_STATUS");
   if (close) return {ok:true,workSession:actual};
-  try { return {...await fullBootstrap(scope,projectName,bridgeId),workSession:actual}; }
+  try { return withState(await fullBootstrap(scope,projectName,bridgeId),actual); }
   catch(e) { return {ok:false,workSession:actual,error:"OPENED_BOOTSTRAP_FAILED: "+String(e.message)}; }
 }
 
@@ -775,7 +810,7 @@ async function fullBootstrap(scope, projectName = "", bridgeId = "") {
     operation: "session.bootstrap",
     source: "ROBERTA",
     bootstrapVersion: "6",
-    bootstrapRevision: "6.4",
+    bootstrapRevision: "6.5",
     completedUtc: new Date().toISOString(),
     scope,
     project: {
@@ -853,11 +888,11 @@ async function readGatewayCommandDiagnostics(limit = 100, bridgeId = "") {
   return response.json();
 }
 
-function buildMcp() {
+function buildMcp(requestKey = "") {
   const mcp = new McpServer(
     { name: "AUTSYS PC BRIDGE", version: VERSION },
     {
-      instructions: "Use the compact AUTSYS tool surface. Before replying or acting check the work session ID and relevant rules. At chat start use session_bootstrap GENERAL for read-only continuity. On RESUMED continue immediately from available context. Retrieve only missing relevant facts or rules. Do not repeat bootstrap or consume handoffs. Never reinitialize on inactivity, reconnection or chat change. Only on explicit user instruction use work_session_transition. Local read access is broader than mutation access: filesystem_read and sqlite_read may read any local volume allowed by the Bridge read policy; filesystem_write, filesystem_manage, filesystem_delete and process_control may mutate or execute only inside AUTHORIZED_ROOTS. ROBERTA has no special filesystem privilege. Use sqlite_read for local SQLite collectors/history, project_db_read/project_db_change/project_db_delete for AUTSYS_PROJECT.sqlite, and project_handoff for handoffs. Never reconstruct configuration from event/tick tables when an authoritative registry/configuration source exists. The legacy pc_execute and old individual tools are compatibility fallbacks and should not be used when a compact typed family is available."
+      instructions: "Use the compact AUTSYS tool surface. Before replying or acting check the work session ID and relevant rules. On the first turn of a new session call session_bootstrap GENERAL once without knownSessionId. Never reuse an ID from a previous session. In this same session continue after pauses or reconnects without bootstrap. If a check is required, supply its knownSessionId. Only reload on explicit request with reload=true and knownSessionId. Local read access is broader than mutation access: filesystem_read and sqlite_read may read any local volume allowed by the Bridge read policy; filesystem_write, filesystem_manage, filesystem_delete and process_control may mutate or execute only inside AUTHORIZED_ROOTS. ROBERTA has no special filesystem privilege. Use sqlite_read for local SQLite collectors/history, project_db_read/project_db_change/project_db_delete for AUTSYS_PROJECT.sqlite, and project_handoff for handoffs. Never reconstruct configuration from event/tick tables when an authoritative registry/configuration source exists. The legacy pc_execute and old individual tools are compatibility fallbacks and should not be used when a compact typed family is available."
     }
   );
 
@@ -891,7 +926,7 @@ function buildMcp() {
 
   mcp.registerTool("work_session_transition", {
     title:"Gestione esplicita sessione AUTSYS",
-    description:"Solo su ordine esplicito di Guido. CHIUDI mantiene ID, APRI solo da CHIUSA crea ID e carica il contesto una volta, RICARICA conserva ID. confirmation = azione, spazio e ID corrente. Mai su pausa o cambio chat.",
+    description:"Solo su ordine esplicito di Guido. CHIUDI mantiene ID, APRI solo da CHIUSA crea ID e carica il contesto una volta, RICARICA conserva ID. confirmation = azione, spazio e ID corrente. Mai su pausa.",
     inputSchema:z.object({action:z.enum(["CHIUDI","APRI","RICARICA"]),expectedId:z.string().uuid(),
       confirmation:z.string(),scope:z.enum(["GENERAL","PROJECT"]).default("GENERAL"),
       projectName:z.string().optional(),bridgeId:z.string().optional()}),
@@ -903,12 +938,16 @@ function buildMcp() {
 
   mcp.registerTool("autsys_bootstrap", {
     title: "Bootstrap AUTSYS",
-    description: "Controllo sola lettura della sessione ROBERTA v6.4. Restituisce solo stato, ID e regola di continuita. Nessun avvio.",
-    inputSchema: z.object({ scope: z.enum(["GENERAL","PROJECT"]), projectName: z.string().optional(), bridgeId: z.string().optional() }),
-    annotations: ro
-  }, async ({ scope, projectName, bridgeId }) => {
-    try { return jsonResult(await bootstrap(scope, projectName || "", bridgeId || "")); }
-    catch (err) { return jsonResult({ ok:false, error:String(err?.message || err) }, true); }
+    description: "Prima risposta di una nuova sessione: bootstrap completo una volta, senza ID precedente. Nella stessa sessione, anche dopo giorni, solo controllo con knownSessionId se necessario. reload solo su richiesta esplicita.",
+    inputSchema: z.object({scope:z.enum(["GENERAL","PROJECT"]),projectName:z.string().optional(),bridgeId:z.string().optional(),
+      knownSessionId:z.string().uuid().optional(),reload:z.boolean().optional()}),
+    annotations: wr
+  }, async ({scope,projectName,bridgeId,knownSessionId,reload},extra) => {
+    try {
+      if (reload && !knownSessionId) throw new Error("WORK_SESSION_ID_REQUIRED");
+      const out = await bootstrap(scope,projectName || "",bridgeId || "",requestKey || sessionKey(extra?._meta),knownSessionId || "",reload);
+      return jsonResult(out,!out.ok);
+    } catch (e) {return jsonResult({ok:false,error:String(e?.message || e)},true);}
   });
 
 
@@ -2073,19 +2112,16 @@ function buildMcp() {
 
   mcp.registerTool("session_bootstrap", {
     title: "Bootstrap AUTSYS",
-    description: "Controllo sola lettura della sessione ROBERTA v6.4. Restituisce solo stato, ID e regola di continuita. Nessun avvio.",
-    inputSchema: z.object({
-      scope: z.enum(["GENERAL", "PROJECT"]),
-      projectName: z.string().optional(),
-      bridgeId: z.string().optional()
-    }),
-    annotations: ro
-  }, async ({ scope, projectName, bridgeId }) => {
+    description: "Prima risposta di una nuova sessione: bootstrap completo una volta, senza ID precedente. Nella stessa sessione, anche dopo giorni, solo controllo con knownSessionId se necessario. reload solo su richiesta esplicita.",
+    inputSchema: z.object({scope:z.enum(["GENERAL","PROJECT"]),projectName:z.string().optional(),bridgeId:z.string().optional(),
+      knownSessionId:z.string().uuid().optional(),reload:z.boolean().optional()}),
+    annotations: wr
+  }, async ({scope,projectName,bridgeId,knownSessionId,reload},extra) => {
     try {
-      return jsonResult(await bootstrap(scope, projectName || "", bridgeId || ""));
-    } catch (e) {
-      return jsonResult({ ok: false, error: String(e?.message || e) }, true);
-    }
+      if (reload && !knownSessionId) throw new Error("WORK_SESSION_ID_REQUIRED");
+      const out = await bootstrap(scope,projectName || "",bridgeId || "",requestKey || sessionKey(extra?._meta),knownSessionId || "",reload);
+      return jsonResult(out,!out.ok);
+    } catch (e) {return jsonResult({ok:false,error:String(e?.message || e)},true);}
   });
 
   mcp.registerTool("project_register", {
@@ -2292,7 +2328,7 @@ app.post("/mcp", async (req, res) => {
     sessionIdGenerator: undefined,
     enableJsonResponse: true
   });
-  const mcp = buildMcp();
+  const mcp = buildMcp(sessionKey(req.body?.params?._meta));
   res.on("close", () => {
     try { transport.close(); } catch {}
     try { mcp.close(); } catch {}
@@ -2321,7 +2357,7 @@ app.get("/health", (_req, res) =>
     product: "AUTSYS MCP FULL FRONT",
     version: VERSION,
     bootstrapVersion: "6",
-    bootstrapRevision: "6.4",
+    bootstrapRevision: "6.5",
     renderTools: true,
     utc: new Date().toISOString()
   }));
